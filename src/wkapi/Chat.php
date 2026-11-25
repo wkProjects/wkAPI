@@ -1,31 +1,80 @@
 <?php
 
+declare(strict_types=1);
+
 namespace wkprojects\wkapi;
 
 use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ClientException;
-use GuzzleHttp\Exception\TransferException;
+use GuzzleHttp\Exception\GuzzleException;
+use wkprojects\wkapi\Exception\ApiException;
+use wkprojects\wkapi\Exception\ChatNotFoundException;
 
 class Chat
 {
-
     private string $server;
     private string $cid;
     private ?string $username;
     private ?string $password;
     private ?string $sid;
 
-    private Client $httpClient;
-    private \stdClass $teamlist;
+    private ClientInterface $httpClient;
+    private ?\stdClass $teamlist = null;
+
+    /**
+     * @param string $server      Webkicks server, e.g. "server5"
+     * @param string $cid         chat id (the path of the chat, e.g. "mychat")
+     * @param ClientInterface|null $httpClient custom HTTP client, e.g. for tests;
+     *                            requests are made with absolute URLs
+     *
+     * @throws \InvalidArgumentException if server or cid are malformed
+     * @throws ChatNotFoundException     if Webkicks doesn't know the chat
+     * @throws ApiException              if Webkicks could not be reached
+     */
+    public function __construct(
+        string $server,
+        string $cid,
+        ?string $username = null,
+        ?string $password = null,
+        ?string $sid = null,
+        ?ClientInterface $httpClient = null
+    ) {
+        $this->setServer($server);
+        $this->setCid($cid);
+        $this->username = $username;
+        $this->password = $password;
+        $this->sid = $sid;
+
+        $this->httpClient = $httpClient ?? new Client([
+            'timeout' => 10,
+            'connect_timeout' => 5,
+            'headers' => ['User-Agent' => 'wkAPI'],
+        ]);
+
+        try {
+            $this->httpClient->request('HEAD', $this->url('/' . rawurlencode($this->cid)));
+        } catch (ClientException $e) {
+            throw new ChatNotFoundException('The chat could not be found', 0, $e);
+        } catch (GuzzleException $e) {
+            throw new ApiException('The chat could not be reached', 1, $e);
+        }
+    }
 
     public function getServer(): string
     {
         return $this->server;
     }
 
-    public function setServer(string $server)
+    public function setServer(string $server): void
     {
+        // the server becomes part of the host name, so only allow a single DNS label
+        if (preg_match('/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i', $server) !== 1) {
+            throw new \InvalidArgumentException("Invalid server '{$server}'");
+        }
         $this->server = $server;
+        $this->sid = null;
+        $this->teamlist = null;
     }
 
     public function getCid(): string
@@ -33,9 +82,14 @@ class Chat
         return $this->cid;
     }
 
-    public function setCid(string $cid)
+    public function setCid(string $cid): void
     {
+        if ($cid === '') {
+            throw new \InvalidArgumentException('The chat id must not be empty');
+        }
         $this->cid = $cid;
+        $this->sid = null;
+        $this->teamlist = null;
     }
 
     public function getUsername(): ?string
@@ -43,9 +97,10 @@ class Chat
         return $this->username;
     }
 
-    public function setUsername(string $username)
+    public function setUsername(string $username): void
     {
         $this->username = $username;
+        $this->sid = null;
     }
 
     public function getPassword(): ?string
@@ -53,7 +108,7 @@ class Chat
         return $this->password;
     }
 
-    public function setPassword(string $password)
+    public function setPassword(string $password): void
     {
         $this->password = $password;
         $this->sid = null;
@@ -64,234 +119,285 @@ class Chat
         return $this->sid;
     }
 
-    public function setSid(string $sid)
+    public function setSid(string $sid): void
     {
         $this->sid = $sid;
     }
 
-    public function __construct(
-        string $server = null,
-        string $cid = null,
-        string $username = null,
-        string $password = null,
-        string $sid = null
-    ) {
-        if (is_null($server) || is_null($cid)) {
-            throw new \Exception("At least server and cid are required");
-        }
-
-        $this->server = $server;
-        $this->cid = $cid;
-        $this->username = $username;
-        $this->password = $password;
-        $this->sid = $sid;
-
-        $this->httpClient = new Client([
-            'base_uri' => "https://{$server}.webkicks.de",
-            'timeout'  => 10,
-            'headers' => ['User-Agent' => 'wkAPI']
-        ]);
-
-        try {
-            $this->httpClient->head("/{$cid}");
-        } catch (ClientException $e) {
-            throw new \Exception("The chat could not be found", 0, $e);
-        }
-    }
-
-
-    public function callWK($method, $parameter = null, bool $with_credentials = true)
+    /**
+     * Calls the JSON API of the chat.
+     *
+     * @return mixed the decoded JSON response (objects as \stdClass)
+     *
+     * @throws ApiException if the request fails or the response isn't JSON
+     */
+    public function callWK(string $method, ?string $parameter = null, bool $withCredentials = true): mixed
     {
-        $wkResponse = null;
         $postData = [
             'job' => $method,
-            'cid' => $this->getCid()
+            'cid' => $this->cid,
         ];
-        if ($with_credentials === true) {
+        if ($withCredentials) {
             $postData['user'] = $this->username;
             $postData['pass'] = $this->password;
         }
-        if (!is_null($parameter)) {
+        if ($parameter !== null) {
             $postData['message'] = $parameter;
         }
+
+        $body = $this->request('POST', '/' . rawurlencode($this->cid) . '/api', ['form_params' => $postData]);
+
         try {
-            $wkResponse = $this->httpClient->post("/{$this->getCid()}/api", ['form_params' => $postData]);
-        } catch (TransferException  $e) {
-            throw new \Exception("The API call failed", 1, $e);
+            return json_decode($body, false, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new ApiException('The API returned an invalid response', 1, $e);
         }
-        return json_decode($wkResponse->getBody());
     }
 
-    public function getToplist(bool $asAdmin = true): array
+    /**
+     * @return array<array-key, \stdClass> users sorted by online time, longest first
+     */
+    public function getToplist(): array
     {
-        $toplist = json_decode(json_encode($this->callWK("get_toplist")), true);
-        uasort($toplist, function ($a, $b) {
-            if ($a["totalseconds"] == $b["totalseconds"]) {
-                return 0;
-            }
-            return ($a["totalseconds"] < $b["totalseconds"] ? +1 : -1);
-        });
-
-        return json_decode(json_encode($toplist), false);
+        $toplist = (array) $this->callWK('get_toplist');
+        uasort($toplist, static fn ($a, $b): int => ($b->totalseconds ?? 0) <=> ($a->totalseconds ?? 0));
+        return $toplist;
     }
 
-    public function getApiSid()
+    /**
+     * @return string|null the session id, or null if the credentials were not accepted
+     */
+    public function getApiSid(): ?string
     {
-        return $this->callWK("get_sid")->sid;
+        $response = $this->callWK('get_sid');
+        if (!is_object($response) || !isset($response->sid) || !is_scalar($response->sid) || $response->sid === '') {
+            return null;
+        }
+        return (string) $response->sid;
     }
 
-    public function getReplacers()
+    public function getReplacers(): mixed
     {
-        return $this->callWK("get_replacers");
+        return $this->callWK('get_replacers');
     }
 
-    public function getSettings()
+    public function getSettings(): mixed
     {
-        return $this->callWK("get_settings");
+        return $this->callWK('get_settings');
     }
 
-    public function getTeam()
+    /**
+     * @return \stdClass with the properties founder, admins and mods
+     */
+    public function getTeam(): \stdClass
     {
-        $teamlist = $this->callWK("get_teamlist_json");
-        $teamlist->founder = $teamlist->hauptadmin;
+        $teamlist = $this->callWK('get_teamlist_json');
+        if (!$teamlist instanceof \stdClass) {
+            throw new ApiException('The API returned an invalid team list');
+        }
+        $teamlist->founder = $teamlist->hauptadmin ?? null;
         unset($teamlist->hauptadmin);
+        $teamlist->admins = (array) ($teamlist->admins ?? []);
+        $teamlist->mods = (array) ($teamlist->mods ?? []);
         return $teamlist;
     }
 
-    public function getOnlineList()
+    public function getOnlineList(): mixed
     {
-        return $this->callWK("get_onlinelist_json");
+        return $this->callWK('get_onlinelist_json');
     }
 
-    public function getAnnouncements()
+    public function getAnnouncements(): mixed
     {
-        return $this->callWK("get_announcements");
+        return $this->callWK('get_announcements');
     }
 
-    public function getAllUsers()
+    public function getAllUsers(): mixed
     {
-        return $this->callWK("get_allusers");
+        return $this->callWK('get_allusers');
     }
 
-    public function getKickedUsers()
+    public function getKickedUsers(): mixed
     {
-        return $this->callWK("get_kickedusers");
+        return $this->callWK('get_kickedusers');
     }
 
-    public function getBannedUsers()
+    public function getBannedUsers(): mixed
     {
-        return $this->callWK("get_bannedusers");
+        return $this->callWK('get_bannedusers');
     }
 
-    public function getLockedUsers()
+    public function getLockedUsers(): mixed
     {
-        return $this->callWK("get_lockedusers");
+        return $this->callWK('get_lockedusers');
     }
 
-    public function getMutedUsers()
+    public function getMutedUsers(): mixed
     {
-        return $this->callWK("get_mutedusers");
+        return $this->callWK('get_mutedusers');
     }
 
-    public function getChannels()
+    public function getChannels(): mixed
     {
-        return $this->callWK("get_channels");
+        return $this->callWK('get_channels');
     }
 
-    public function getCmdLog()
+    public function getCmdLog(): mixed
     {
-        return $this->callWK("get_cmdlog");
+        return $this->callWK('get_cmdlog');
     }
 
-    public function getRegLog()
+    public function getRegLog(): mixed
     {
-        return $this->callWK("get_reglog");
+        return $this->callWK('get_reglog');
     }
 
-    public function getInvalidPassLog()
+    public function getInvalidPassLog(): mixed
     {
-        return $this->callWK("get_invalidpasslog");
+        return $this->callWK('get_invalidpasslog');
     }
 
-    public function getDelLog()
+    public function getDelLog(): mixed
     {
-        return $this->callWK("get_dellog");
+        return $this->callWK('get_dellog');
     }
 
-    public function getUserdata($username)
+    public function getUserdata(string $username): mixed
     {
-        return $this->callWK("get_userdata", $username);
+        return $this->callWK('get_userdata', $username);
     }
 
-    public function checkUser()
+    /**
+     * Checks the credentials by opening the chat input frame.
+     *
+     * @return int one of the Constants::USER_* values
+     */
+    public function checkUser(): int
     {
-        if (is_null($this->sid)) {
+        if ($this->sid === null) {
             $this->sid = $this->getApiSid();
         }
-        $response = $this->httpClient->get("/{$this->cid}/index/{$this->username}/{$this->sid}/start/main")->getBody();
-        if (preg_match('@Falscher Benutzername@is', $response)) {
-            return Constants::USER_NOT_FOUND;
-        }
-        if (preg_match('@pass_remind@is', $response)) {
+        if ($this->sid === null) {
             return Constants::USER_CREDENTIALS_INCORRECT;
         }
-        if (preg_match('@Fehler: Timeout. Bitte neu einloggen.@is', $response)) {
+
+        $response = $this->request('GET', sprintf(
+            '/%s/index/%s/%s/start/main',
+            rawurlencode($this->cid),
+            rawurlencode((string) $this->username),
+            rawurlencode($this->sid)
+        ));
+
+        if (preg_match('@Falscher Benutzername@i', $response) === 1) {
+            return Constants::USER_NOT_FOUND;
+        }
+        if (preg_match('@pass_remind@i', $response) === 1) {
+            return Constants::USER_CREDENTIALS_INCORRECT;
+        }
+        if (preg_match('@Fehler: Timeout\. Bitte neu einloggen\.@i', $response) === 1) {
             return Constants::USER_CREDENTIALS_CORRECT;
         }
-        if (preg_match('@<title>Chat-Input</title>@is', $response)) {
+        if (preg_match('@<title>Chat-Input</title>@i', $response) === 1) {
             return Constants::USER_CREDENTIALS_CORRECT_AND_LOGGED_IN;
         }
+        return Constants::USER_STATUS_UNKNOWN;
     }
 
-    public function login()
+    /**
+     * @return bool false if Webkicks reported an error (e.g. wrong password)
+     */
+    public function login(): bool
     {
-        $data = ["cid" => $this->cid, "user" => $this->username, "pass" => $this->password, "job" => "ok"];
-        $lines = $this->httpClient->post("/{$this->cid}/", ['form_params' => $data])->getBody();
+        $data = ['cid' => $this->cid, 'user' => $this->username, 'pass' => $this->password, 'job' => 'ok'];
+        $response = $this->request('POST', '/' . rawurlencode($this->cid) . '/', ['form_params' => $data]);
 
-        if (preg_match("/Fehler:/", $lines) == 1) {
+        return preg_match('/Fehler:/', $response) !== 1;
+    }
+
+    public function logout(): bool
+    {
+        return $this->sendMessage('/exit');
+    }
+
+    /**
+     * @param string $message UTF-8; converted to ISO-8859-1 for Webkicks
+     *                        (characters outside of it become "?")
+     *
+     * @return bool false if the message is empty or no session id could be obtained
+     */
+    public function sendMessage(string $message): bool
+    {
+        if ($message === '') {
             return false;
         }
-        return true;
-    }
-
-    public function logout()
-    {
-        $this->sendMessage("/exit");
-    }
-
-    public function sendMessage($message)
-    {
-        if (empty($message)) {
-            return false;
-        }
-        if (is_null($this->sid)) {
+        if ($this->sid === null) {
             $this->sid = $this->getApiSid();
         }
+        if ($this->sid === null) {
+            return false;
+        }
         $data = [
-            "cid" => $this->cid,
-            "user" => $this->username,
-            "pass" => $this->sid,
-            "message" => utf8_decode($message)
+            'cid' => $this->cid,
+            'user' => $this->username,
+            'pass' => $this->sid,
+            'message' => mb_convert_encoding($message, 'ISO-8859-1', 'UTF-8'),
         ];
-        $this->httpClient->post("/cgi-bin/chat.cgi", ['form_params' => $data]);
+        $this->request('POST', '/cgi-bin/chat.cgi', ['form_params' => $data]);
         return true;
     }
 
-    public function isFounder($username)
+    public function isFounder(string $username): bool
     {
-        $this->teamlist ??= $this->getTeam();
-        return strtolower($this->teamlist->founder) === strtolower($username);
+        $founder = $this->team()->founder;
+        return is_string($founder) && self::normalizeName($founder) === self::normalizeName($username);
     }
 
-    public function hasAdminPrivileges($username)
+    public function hasAdminPrivileges(string $username): bool
     {
-        $this->teamlist ??= $this->getTeam();
-        return $this->isFounder($username) || in_array(strtolower($username), array_map('strtolower', $this->teamlist->admins));
+        return $this->isFounder($username)
+            || self::containsName($this->team()->admins, $username);
     }
 
-    public function hasModPrivileges($username)
+    public function hasModPrivileges(string $username): bool
     {
-        $this->teamlist ??= $this->getTeam();
-        return $this->hasAdminPrivileges(strtolower($username)) || in_array(strtolower($username), array_map('strtolower', $this->teamlist->mods));
+        return $this->hasAdminPrivileges($username)
+            || self::containsName($this->team()->mods, $username);
+    }
+
+    private function team(): \stdClass
+    {
+        return $this->teamlist ??= $this->getTeam();
+    }
+
+    private static function normalizeName(mixed $name): string
+    {
+        return mb_strtolower((string) $name, 'UTF-8');
+    }
+
+    /**
+     * @param array<mixed> $names
+     */
+    private static function containsName(array $names, string $username): bool
+    {
+        return in_array(self::normalizeName($username), array_map(self::normalizeName(...), $names), true);
+    }
+
+    private function url(string $path): string
+    {
+        return "https://{$this->server}.webkicks.de{$path}";
+    }
+
+    /**
+     * @param array<string, mixed> $options Guzzle request options
+     *
+     * @throws ApiException
+     */
+    private function request(string $method, string $path, array $options = []): string
+    {
+        try {
+            return (string) $this->httpClient->request($method, $this->url($path), $options)->getBody();
+        } catch (GuzzleException $e) {
+            throw new ApiException('The API call failed', 1, $e);
+        }
     }
 }

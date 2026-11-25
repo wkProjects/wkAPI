@@ -1,0 +1,358 @@
+<?php
+
+declare(strict_types=1);
+
+namespace wkprojects\wkapi\Tests;
+
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Request;
+use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
+use wkprojects\wkapi\Chat;
+use wkprojects\wkapi\Constants;
+use wkprojects\wkapi\Exception\ApiException;
+use wkprojects\wkapi\Exception\ChatNotFoundException;
+
+final class ChatTest extends TestCase
+{
+    private MockHandler $mock;
+
+    /** @var \ArrayObject<int, array<mixed>> filled by Guzzle's history middleware */
+    private \ArrayObject $history;
+
+    private function client(): Client
+    {
+        $this->mock = new MockHandler();
+        $history = new \ArrayObject();
+        $this->history = $history;
+        $stack = HandlerStack::create($this->mock);
+        $stack->push(Middleware::history($history));
+        return new Client(['handler' => $stack]);
+    }
+
+    /**
+     * Creates a chat; the HEAD request of the constructor is answered with 200.
+     *
+     * @param Response|\Throwable ...$responses responses for the following requests
+     */
+    private function chat(?string $sid = null, Response|\Throwable ...$responses): Chat
+    {
+        $client = $this->client();
+        $this->mock->append(new Response(200), ...$responses);
+        return new Chat('server5', 'testchat', 'Bot', 'secret', $sid, $client);
+    }
+
+    private static function json(mixed $data): Response
+    {
+        return new Response(200, ['Content-Type' => 'application/json'], json_encode($data, JSON_THROW_ON_ERROR));
+    }
+
+    private function request(int $index): RequestInterface
+    {
+        $request = $this->history[$index]['request'] ?? null;
+        self::assertInstanceOf(RequestInterface::class, $request);
+        return $request;
+    }
+
+    /** @return array<string, string> */
+    private function formData(int $index): array
+    {
+        parse_str((string) $this->request($index)->getBody(), $data);
+        /** @var array<string, string> $data */
+        return $data;
+    }
+
+    public function testConstructorChecksThatTheChatExists(): void
+    {
+        $this->chat();
+
+        self::assertSame('HEAD', $this->request(0)->getMethod());
+        self::assertSame('https://server5.webkicks.de/testchat', (string) $this->request(0)->getUri());
+    }
+
+    public function testConstructorThrowsForUnknownChat(): void
+    {
+        $client = $this->client();
+        $this->mock->append(new Response(404));
+
+        $this->expectException(ChatNotFoundException::class);
+        new Chat('server5', 'nochat', null, null, null, $client);
+    }
+
+    public function testConstructorThrowsApiExceptionWhenWebkicksIsUnreachable(): void
+    {
+        $client = $this->client();
+        $this->mock->append(new ConnectException('timeout', new Request('HEAD', '/')));
+
+        $this->expectException(ApiException::class);
+        new Chat('server5', 'testchat', null, null, null, $client);
+    }
+
+    public function testExceptionsStayCatchableAsException(): void
+    {
+        $client = $this->client();
+        $this->mock->append(new Response(404));
+
+        try {
+            new Chat('server5', 'nochat', null, null, null, $client);
+            self::fail('no exception thrown');
+        } catch (\Exception $e) {
+            self::assertInstanceOf(ChatNotFoundException::class, $e);
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function invalidServers(): iterable
+    {
+        yield 'host injection' => ['evil.example/#'];
+        yield 'dot' => ['server5.evil'];
+        yield 'empty' => [''];
+        yield 'leading dash' => ['-server'];
+    }
+
+    #[DataProvider('invalidServers')]
+    public function testRejectsInvalidServer(string $server): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        new Chat($server, 'testchat', null, null, null, $this->client());
+    }
+
+    public function testRejectsEmptyCid(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        new Chat('server5', '', null, null, null, $this->client());
+    }
+
+    public function testCallWkPostsCredentialsAndDecodesJson(): void
+    {
+        $chat = $this->chat(null, self::json(['foo' => 'bar']));
+
+        $result = $chat->callWK('get_settings', 'param');
+
+        self::assertEquals((object) ['foo' => 'bar'], $result);
+        self::assertSame('POST', $this->request(1)->getMethod());
+        self::assertSame('https://server5.webkicks.de/testchat/api', (string) $this->request(1)->getUri());
+        self::assertSame(
+            ['job' => 'get_settings', 'cid' => 'testchat', 'user' => 'Bot', 'pass' => 'secret', 'message' => 'param'],
+            $this->formData(1)
+        );
+    }
+
+    public function testCallWkWithoutCredentials(): void
+    {
+        $chat = $this->chat(null, self::json([]));
+
+        $chat->callWK('get_settings', null, false);
+
+        self::assertSame(['job' => 'get_settings', 'cid' => 'testchat'], $this->formData(1));
+    }
+
+    public function testCallWkThrowsOnInvalidJson(): void
+    {
+        $chat = $this->chat(null, new Response(200, [], 'Fehler: kaputt'));
+
+        $this->expectException(ApiException::class);
+        $chat->callWK('get_settings');
+    }
+
+    public function testCallWkThrowsOnServerError(): void
+    {
+        $chat = $this->chat(null, new Response(500));
+
+        $this->expectException(ApiException::class);
+        $chat->callWK('get_settings');
+    }
+
+    public function testGetApiSid(): void
+    {
+        $chat = $this->chat(null, self::json(['sid' => 'abc123']));
+
+        self::assertSame('abc123', $chat->getApiSid());
+    }
+
+    public function testGetApiSidReturnsNullWhenCredentialsAreRejected(): void
+    {
+        $chat = $this->chat(null, self::json(['error' => 'wrong password']));
+
+        self::assertNull($chat->getApiSid());
+    }
+
+    public function testCheckUserFetchesSidAndRecognizesValidCredentials(): void
+    {
+        $chat = $this->chat(
+            null,
+            self::json(['sid' => 'abc123']),
+            new Response(200, [], '<html>Fehler: Timeout. Bitte neu einloggen.</html>')
+        );
+
+        self::assertSame(Constants::USER_CREDENTIALS_CORRECT, $chat->checkUser());
+        self::assertSame('abc123', $chat->getSid());
+        self::assertSame(
+            'https://server5.webkicks.de/testchat/index/Bot/abc123/start/main',
+            (string) $this->request(2)->getUri()
+        );
+    }
+
+    /** @return iterable<string, array{string, int}> */
+    public static function checkUserPages(): iterable
+    {
+        yield 'not found' => ['Falscher Benutzername!', Constants::USER_NOT_FOUND];
+        yield 'wrong password' => ['<a href="pass_remind">', Constants::USER_CREDENTIALS_INCORRECT];
+        yield 'logged in' => ['<title>Chat-Input</title>', Constants::USER_CREDENTIALS_CORRECT_AND_LOGGED_IN];
+        yield 'unknown page' => ['<html>Wartungsarbeiten</html>', Constants::USER_STATUS_UNKNOWN];
+    }
+
+    #[DataProvider('checkUserPages')]
+    public function testCheckUserInterpretsPage(string $page, int $expected): void
+    {
+        $chat = $this->chat('knownsid', new Response(200, [], $page));
+
+        self::assertSame($expected, $chat->checkUser());
+    }
+
+    public function testCheckUserWithoutSidMeansIncorrectCredentials(): void
+    {
+        $chat = $this->chat(null, self::json(['error' => 'wrong password']));
+
+        self::assertSame(Constants::USER_CREDENTIALS_INCORRECT, $chat->checkUser());
+        self::assertCount(2, $this->history);
+    }
+
+    public function testCheckUserEncodesPathSegments(): void
+    {
+        $client = $this->client();
+        $this->mock->append(new Response(200), new Response(200, [], '<title>Chat-Input</title>'));
+        $chat = new Chat('server5', 'testchat', 'a/b?c', 'secret', 's#d', $client);
+
+        $chat->checkUser();
+
+        self::assertSame(
+            'https://server5.webkicks.de/testchat/index/a%2Fb%3Fc/s%23d/start/main',
+            (string) $this->request(1)->getUri()
+        );
+    }
+
+    public function testSendMessageConvertsToLatin1(): void
+    {
+        $chat = $this->chat('knownsid', new Response(200));
+
+        self::assertTrue($chat->sendMessage('Grüße 😀'));
+
+        self::assertSame('https://server5.webkicks.de/cgi-bin/chat.cgi', (string) $this->request(1)->getUri());
+        self::assertSame(
+            ['cid' => 'testchat', 'user' => 'Bot', 'pass' => 'knownsid', 'message' => "Gr\xFC\xDFe ?"],
+            $this->formData(1)
+        );
+    }
+
+    public function testSendMessageAcceptsZero(): void
+    {
+        $chat = $this->chat('knownsid', new Response(200));
+
+        self::assertTrue($chat->sendMessage('0'));
+        self::assertSame('0', $this->formData(1)['message']);
+    }
+
+    public function testSendMessageIgnoresEmptyMessage(): void
+    {
+        $chat = $this->chat('knownsid');
+
+        self::assertFalse($chat->sendMessage(''));
+        self::assertCount(1, $this->history);
+    }
+
+    public function testSendMessageFailsWithoutSid(): void
+    {
+        $chat = $this->chat(null, self::json([]));
+
+        self::assertFalse($chat->sendMessage('hallo'));
+        self::assertCount(2, $this->history);
+    }
+
+    public function testLogin(): void
+    {
+        $chat = $this->chat(
+            null,
+            new Response(200, [], '<html>chat</html>'),
+            new Response(200, [], 'Fehler: falsches Passwort')
+        );
+
+        self::assertTrue($chat->login());
+        self::assertSame('https://server5.webkicks.de/testchat/', (string) $this->request(1)->getUri());
+        self::assertSame(['cid' => 'testchat', 'user' => 'Bot', 'pass' => 'secret', 'job' => 'ok'], $this->formData(1));
+        self::assertFalse($chat->login());
+    }
+
+    public function testSetServerChangesTargetHostAndResetsSid(): void
+    {
+        $chat = $this->chat('knownsid', self::json(['sid' => 'newsid']));
+
+        $chat->setServer('server2');
+        self::assertNull($chat->getSid());
+        $chat->getApiSid();
+
+        self::assertSame('https://server2.webkicks.de/testchat/api', (string) $this->request(1)->getUri());
+    }
+
+    public function testSetPasswordResetsSid(): void
+    {
+        $chat = $this->chat('knownsid');
+
+        $chat->setPassword('other');
+
+        self::assertNull($chat->getSid());
+    }
+
+    public function testGetToplistSortsByOnlineTime(): void
+    {
+        $chat = $this->chat(null, self::json([
+            'alice' => ['totalseconds' => 10],
+            'bob' => ['totalseconds' => 300],
+            'carol' => ['totalseconds' => 20],
+        ]));
+
+        $toplist = $chat->getToplist();
+
+        self::assertSame(['bob', 'carol', 'alice'], array_keys($toplist));
+        self::assertSame(300, $toplist['bob']->totalseconds);
+    }
+
+    public function testGetTeamRenamesHauptadmin(): void
+    {
+        $chat = $this->chat(null, self::json(['hauptadmin' => 'Boss', 'admins' => ['Anna'], 'mods' => ['Mo']]));
+
+        $team = $chat->getTeam();
+
+        self::assertSame('Boss', $team->founder);
+        self::assertFalse(isset($team->hauptadmin));
+        self::assertSame(['Anna'], $team->admins);
+    }
+
+    public function testPrivilegesAreCaseInsensitiveAndHierarchical(): void
+    {
+        $chat = $this->chat(null, self::json(['hauptadmin' => 'Boss', 'admins' => ['Anna'], 'mods' => ['Mo']]));
+
+        self::assertTrue($chat->isFounder('boss'));
+        self::assertTrue($chat->hasAdminPrivileges('BOSS'));
+        self::assertTrue($chat->hasAdminPrivileges('anna'));
+        self::assertFalse($chat->hasAdminPrivileges('mo'));
+        self::assertTrue($chat->hasModPrivileges('Mo'));
+        self::assertTrue($chat->hasModPrivileges('Anna'));
+        self::assertFalse($chat->hasModPrivileges('guest'));
+        // the team list is fetched once
+        self::assertCount(2, $this->history);
+    }
+
+    public function testPrivilegesWithMissingTeamEntries(): void
+    {
+        $chat = $this->chat(null, self::json(['hauptadmin' => 'Boss']));
+
+        self::assertFalse($chat->hasModPrivileges('someone'));
+    }
+}
