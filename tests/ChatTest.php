@@ -139,9 +139,34 @@ final class ChatTest extends TestCase
         self::assertSame('POST', $this->request(1)->getMethod());
         self::assertSame('https://server5.webkicks.de/testchat/api', (string) $this->request(1)->getUri());
         self::assertSame(
-            ['job' => 'get_settings', 'cid' => 'testchat', 'user' => 'Bot', 'pass' => 'secret', 'message' => 'param'],
+            ['job' => 'get_settings', 'cid' => 'testchat', 'user' => 'bot', 'pass' => 'secret', 'message' => 'param'],
             $this->formData(1)
         );
+    }
+
+    public function testCallWkSendsLowerCaseUsername(): void
+    {
+        $client = $this->client();
+        $this->mock->append(new Response(200), self::json(['sid' => 'abc123']));
+        $chat = new Chat('server5', 'testchat', 'MyBÖT', 'secret', null, $client);
+
+        self::assertSame('abc123', $chat->getApiSid());
+        self::assertSame('myböt', $this->formData(1)['user']);
+    }
+
+    public function testCallWkConvertsLatin1Responses(): void
+    {
+        $body = mb_convert_encoding('{"admins":["Jürgen"]}', 'ISO-8859-1', 'UTF-8');
+        $chat = $this->chat(null, new Response(200, ['Content-Type' => 'text/html; charset=ISO-8859-1'], $body));
+
+        self::assertEquals((object) ['admins' => ['Jürgen']], $chat->callWK('get_teamlist_json'));
+    }
+
+    public function testCallWkKeepsUtf8Responses(): void
+    {
+        $chat = $this->chat(null, self::json(['admins' => ['Jürgen']]));
+
+        self::assertEquals((object) ['admins' => ['Jürgen']], $chat->callWK('get_teamlist_json'));
     }
 
     public function testCallWkWithoutCredentials(): void
@@ -238,17 +263,45 @@ final class ChatTest extends TestCase
         );
     }
 
-    public function testSendMessageConvertsToLatin1(): void
+    public function testSendMessageSendsUtf8(): void
     {
-        $chat = $this->chat('knownsid', new Response(200));
+        $chat = $this->chat('knownsid', new Response(204));
 
         self::assertTrue($chat->sendMessage('Grüße 😀'));
 
         self::assertSame('https://server5.webkicks.de/cgi-bin/chat.cgi', (string) $this->request(1)->getUri());
         self::assertSame(
-            ['cid' => 'testchat', 'user' => 'Bot', 'pass' => 'knownsid', 'message' => "Gr\xFC\xDFe ?"],
+            ['cid' => 'testchat', 'user' => 'Bot', 'pass' => 'knownsid', 'message' => 'Grüße 😀'],
             $this->formData(1)
         );
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function refusalPages(): iterable
+    {
+        yield 'not logged in' => ['<html><body>Fehler: Timeout. Bitte neu einloggen.</body></html>'];
+        yield 'too long' => ['<html><body>Fehler: fs54SdFsA.</body></html>'];
+    }
+
+    #[DataProvider('refusalPages')]
+    public function testSendMessageReportsRefusal(string $page): void
+    {
+        $chat = $this->chat('knownsid', new Response(200, [], $page));
+
+        self::assertFalse($chat->sendMessage('hallo'));
+    }
+
+    public function testLogout(): void
+    {
+        $chat = $this->chat(
+            'knownsid',
+            new Response(200, [], '<html>bye, Bot</html>'),
+            new Response(200, [], '<html>Fehler: Timeout. Bitte neu einloggen.</html>')
+        );
+
+        self::assertTrue($chat->logout());
+        self::assertSame('/exit', $this->formData(1)['message']);
+        self::assertFalse($chat->logout());
     }
 
     public function testSendMessageAcceptsZero(): void

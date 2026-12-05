@@ -138,7 +138,8 @@ class Chat
             'cid' => $this->cid,
         ];
         if ($withCredentials) {
-            $postData['user'] = $this->username;
+            // get_sid only accepts the account name in lower case
+            $postData['user'] = $this->username === null ? null : mb_strtolower($this->username, 'UTF-8');
             $postData['pass'] = $this->password;
         }
         if ($parameter !== null) {
@@ -146,6 +147,10 @@ class Chat
         }
 
         $body = $this->request('POST', '/' . rawurlencode($this->cid) . '/api', ['form_params' => $postData]);
+        // the API declares ISO-8859-1; keep bodies that already are valid UTF-8 (ASCII included)
+        if (!mb_check_encoding($body, 'UTF-8')) {
+            $body = mb_convert_encoding($body, 'UTF-8', 'ISO-8859-1');
+        }
 
         try {
             return json_decode($body, false, 512, JSON_THROW_ON_ERROR);
@@ -314,16 +319,19 @@ class Chat
         return preg_match('/Fehler:/', $response) !== 1;
     }
 
+    /**
+     * @return bool false if Webkicks refused the logout (e.g. the account isn't logged in)
+     */
     public function logout(): bool
     {
         return $this->sendMessage('/exit');
     }
 
     /**
-     * @param string $message UTF-8; converted to ISO-8859-1 for Webkicks
-     *                        (characters outside of it become "?")
+     * @param string $message UTF-8; Webkicks accepts up to 820 bytes and refuses longer messages as a whole
      *
-     * @return bool false if the message is empty or no session id could be obtained
+     * @return bool false if the message is empty, no session id could be obtained or Webkicks refused the
+     *              message (e.g. the account isn't logged in or the message is too long)
      */
     public function sendMessage(string $message): bool
     {
@@ -340,10 +348,13 @@ class Chat
             'cid' => $this->cid,
             'user' => $this->username,
             'pass' => $this->sid,
-            'message' => mb_convert_encoding($message, 'ISO-8859-1', 'UTF-8'),
+            'message' => $message,
         ];
-        $this->request('POST', '/cgi-bin/chat.cgi', ['form_params' => $data]);
-        return true;
+        $response = $this->request('POST', '/cgi-bin/chat.cgi', ['form_params' => $data]);
+
+        // chat.cgi answers refusals with HTTP 200 and an error page:
+        // "Fehler: Timeout. Bitte neu einloggen." or e.g. "Fehler: fs54SdFsA." for a message that is too long
+        return preg_match('/Fehler:|Bitte neu einloggen/', $response) !== 1;
     }
 
     public function isFounder(string $username): bool
