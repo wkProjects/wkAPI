@@ -1,5 +1,13 @@
 version: 2
 updates:
+  # composer.lock (the development tools); for new major versions the ranges in composer.json are widened
+  - package-ecosystem: "composer"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
