@@ -8,6 +8,8 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\TransferStats;
+use Psr\Http\Message\UriInterface;
 use wkprojects\wkapi\Exception\ApiException;
 use wkprojects\wkapi\Exception\ChatNotFoundException;
 
@@ -30,7 +32,7 @@ class Chat
      *
      * @throws \InvalidArgumentException if server or cid are malformed
      * @throws ChatNotFoundException     if Webkicks doesn't know the chat
-     * @throws ApiException              if Webkicks could not be reached
+     * @throws ApiException              if Webkicks could not be reached or answered with another error
      */
     public function __construct(
         string $server,
@@ -52,12 +54,20 @@ class Chat
             'headers' => ['User-Agent' => 'wkAPI'],
         ]);
 
+        // Webkicks answers /<chat> with 404 for unknown chats; known chats redirect to /<chat>/
+        $finalUri = null;
         try {
-            $this->httpClient->request('HEAD', $this->url('/' . rawurlencode($this->cid)));
+            $this->httpClient->request('HEAD', $this->url('/' . rawurlencode($this->cid)), self::trackUri($finalUri));
         } catch (ClientException $e) {
-            throw new ChatNotFoundException('The chat could not be found', 0, $e);
+            if ($e->getResponse()->getStatusCode() === 404) {
+                throw new ChatNotFoundException('The chat could not be found', 0, $e);
+            }
+            throw new ApiException('The chat could not be reached', 1, $e);
         } catch (GuzzleException $e) {
             throw new ApiException('The chat could not be reached', 1, $e);
+        }
+        if (!$this->isChatUri($finalUri)) {
+            throw new ChatNotFoundException('The chat could not be found');
         }
     }
 
@@ -129,7 +139,9 @@ class Chat
      *
      * @return mixed the decoded JSON response (objects as \stdClass)
      *
-     * @throws ApiException if the request fails or the response isn't JSON
+     * @throws ChatNotFoundException if Webkicks says the chat doesn't exist
+     * @throws ApiException          if the request fails, Webkicks reports another error as XML
+     *                               or the response isn't JSON
      */
     public function callWK(string $method, ?string $parameter = null, bool $withCredentials = true): mixed
     {
@@ -150,6 +162,14 @@ class Chat
         // the API declares ISO-8859-1; keep bodies that already are valid UTF-8 (ASCII included)
         if (!mb_check_encoding($body, 'UTF-8')) {
             $body = mb_convert_encoding($body, 'UTF-8', 'ISO-8859-1');
+        }
+        // some errors come as XML: <wkerror><errorstring>Chat existiert nicht.</errorstring></wkerror>
+        if (preg_match('@<wkerror>.*?<errorstring>(.*?)</errorstring>@s', $body, $m) === 1) {
+            $error = trim(html_entity_decode($m[1], ENT_QUOTES | ENT_XML1, 'UTF-8'));
+            if ($error === 'Chat existiert nicht.') {
+                throw new ChatNotFoundException('The chat could not be found');
+            }
+            throw new ApiException("The API returned an error: {$error}", 1);
         }
 
         try {
@@ -275,6 +295,9 @@ class Chat
     /**
      * Checks the credentials by opening the chat input frame.
      *
+     * Without a session id, wrong credentials and unknown users both give USER_CREDENTIALS_INCORRECT:
+     * get_sid answers both with the same error.
+     *
      * @return int one of the Constants::USER_* values
      */
     public function checkUser(): int
@@ -293,30 +316,38 @@ class Chat
             rawurlencode($this->sid)
         ));
 
+        // the specific pages first: the password page ("Das angegebene Passwort ist nicht korrekt!") links to
+        // pass_remind, other pages might as well
+        if (preg_match('@<title>Chat-Input</title>@i', $response) === 1) {
+            return Constants::USER_CREDENTIALS_CORRECT_AND_LOGGED_IN;
+        }
+        if (preg_match('@Fehler: Timeout\. Bitte neu einloggen\.@i', $response) === 1) {
+            return Constants::USER_CREDENTIALS_CORRECT;
+        }
         if (preg_match('@Falscher Benutzername@i', $response) === 1) {
             return Constants::USER_NOT_FOUND;
         }
         if (preg_match('@pass_remind@i', $response) === 1) {
             return Constants::USER_CREDENTIALS_INCORRECT;
         }
-        if (preg_match('@Fehler: Timeout\. Bitte neu einloggen\.@i', $response) === 1) {
-            return Constants::USER_CREDENTIALS_CORRECT;
-        }
-        if (preg_match('@<title>Chat-Input</title>@i', $response) === 1) {
-            return Constants::USER_CREDENTIALS_CORRECT_AND_LOGGED_IN;
-        }
         return Constants::USER_STATUS_UNKNOWN;
     }
 
     /**
-     * @return bool false if Webkicks reported an error (e.g. wrong password)
+     * @return bool false if Webkicks reported an error (e.g. wrong password) or doesn't know the chat
      */
     public function login(): bool
     {
         $data = ['cid' => $this->cid, 'user' => $this->username, 'pass' => $this->password, 'job' => 'ok'];
-        $response = $this->request('POST', '/' . rawurlencode($this->cid) . '/', ['form_params' => $data]);
+        $finalUri = null;
+        $response = $this->request(
+            'POST',
+            '/' . rawurlencode($this->cid) . '/',
+            ['form_params' => $data] + self::trackUri($finalUri)
+        );
 
-        return preg_match('/Fehler:/', $response) !== 1;
+        // unknown chats redirect to the Webkicks start page
+        return $this->isChatUri($finalUri) && preg_match('/Fehler:/', $response) !== 1;
     }
 
     /**
@@ -380,17 +411,41 @@ class Chat
         return $this->teamlist ??= $this->getTeam();
     }
 
-    private static function normalizeName(mixed $name): string
+    private static function normalizeName(string $name): string
     {
-        return mb_strtolower((string) $name, 'UTF-8');
+        return mb_strtolower($name, 'UTF-8');
     }
 
     /**
-     * @param array<mixed> $names
+     * @param array<mixed> $names entries that aren't strings are ignored
      */
     private static function containsName(array $names, string $username): bool
     {
+        $names = array_filter($names, is_string(...));
         return in_array(self::normalizeName($username), array_map(self::normalizeName(...), $names), true);
+    }
+
+    /**
+     * Guzzle options that store the address of the last response (after redirects) in $finalUri.
+     * Stays null if the client doesn't report transfer stats.
+     *
+     * @return array<string, mixed>
+     */
+    private static function trackUri(?UriInterface &$finalUri): array
+    {
+        return ['on_stats' => static function (TransferStats $stats) use (&$finalUri): void {
+            $finalUri = $stats->getEffectiveUri();
+        }];
+    }
+
+    /** Whether a response came from the chat's own address, not from a redirect away from it. */
+    private function isChatUri(?UriInterface $uri): bool
+    {
+        if ($uri === null) {
+            return true;
+        }
+        $path = rtrim(rawurldecode($uri->getPath()), '/');
+        return str_ends_with($path, '/' . $this->cid);
     }
 
     private function url(string $path): string

@@ -85,6 +85,40 @@ final class ChatTest extends TestCase
         new Chat('server5', 'nochat', null, null, null, $client);
     }
 
+    public function testConstructorFollowsTheRedirectOfKnownChats(): void
+    {
+        // as on Webkicks: /<chat> redirects to /<chat>/
+        $client = $this->client();
+        $this->mock->append(
+            new Response(301, ['Location' => 'https://server5.webkicks.de/testchat/']),
+            new Response(200)
+        );
+
+        $chat = new Chat('server5', 'testchat', null, null, null, $client);
+
+        self::assertSame('testchat', $chat->getCid());
+        self::assertSame('https://server5.webkicks.de/testchat/', (string) $this->request(1)->getUri());
+    }
+
+    public function testConstructorThrowsWhenRedirectedAwayFromTheChat(): void
+    {
+        // as on Webkicks for /<chat>/ of an unknown chat
+        $client = $this->client();
+        $this->mock->append(new Response(301, ['Location' => 'https://www.webkicks.de/']), new Response(200));
+
+        $this->expectException(ChatNotFoundException::class);
+        new Chat('server5', 'nochat', null, null, null, $client);
+    }
+
+    public function testConstructorThrowsApiExceptionForOtherClientErrors(): void
+    {
+        $client = $this->client();
+        $this->mock->append(new Response(429));
+
+        $this->expectException(ApiException::class);
+        new Chat('server5', 'testchat', null, null, null, $client);
+    }
+
     public function testConstructorThrowsApiExceptionWhenWebkicksIsUnreachable(): void
     {
         $client = $this->client();
@@ -194,6 +228,30 @@ final class ChatTest extends TestCase
         $chat->callWK('get_settings');
     }
 
+    public function testCallWkThrowsChatNotFoundForWkError(): void
+    {
+        $xml = mb_convert_encoding(
+            "<?xml version=\"1.0\" encoding=\"ISO-8859-1\" standalone=\"yes\"?>\n<wkerror>\n"
+            . "     <errorstring>Chat existiert nicht.</errorstring>\n</wkerror>\n",
+            'ISO-8859-1',
+            'UTF-8'
+        );
+        $chat = $this->chat(null, new Response(200, ['Content-Type' => 'text/xml; charset=ISO-8859-1'], $xml));
+
+        $this->expectException(ChatNotFoundException::class);
+        $chat->getApiSid();
+    }
+
+    public function testCallWkThrowsApiExceptionWithTheMessageOfOtherWkErrors(): void
+    {
+        $xml = '<wkerror><errorstring>Gesperrt &amp; zu</errorstring></wkerror>';
+        $chat = $this->chat(null, new Response(200, [], $xml));
+
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('The API returned an error: Gesperrt & zu');
+        $chat->callWK('get_settings');
+    }
+
     public function testGetApiSid(): void
     {
         $chat = $this->chat(null, self::json(['sid' => 'abc123']));
@@ -229,7 +287,15 @@ final class ChatTest extends TestCase
     {
         yield 'not found' => ['Falscher Benutzername!', Constants::USER_NOT_FOUND];
         yield 'wrong password' => ['<a href="pass_remind">', Constants::USER_CREDENTIALS_INCORRECT];
+        yield 'wrong password (real page)' => [
+            '<title>Fehler</title>Fehler: Das angegebene Passwort ist nicht korrekt! <a href="/x/pass_remind/">',
+            Constants::USER_CREDENTIALS_INCORRECT,
+        ];
         yield 'logged in' => ['<title>Chat-Input</title>', Constants::USER_CREDENTIALS_CORRECT_AND_LOGGED_IN];
+        yield 'timeout with password link' => [
+            'Fehler: Timeout. Bitte neu einloggen. <a href="pass_remind">',
+            Constants::USER_CREDENTIALS_CORRECT,
+        ];
         yield 'unknown page' => ['<html>Wartungsarbeiten</html>', Constants::USER_STATUS_UNKNOWN];
     }
 
@@ -342,6 +408,17 @@ final class ChatTest extends TestCase
         self::assertFalse($chat->login());
     }
 
+    public function testLoginFailsWhenRedirectedAwayFromTheChat(): void
+    {
+        $chat = $this->chat(
+            null,
+            new Response(301, ['Location' => 'https://www.webkicks.de/']),
+            new Response(200, [], '<html>Webkicks</html>')
+        );
+
+        self::assertFalse($chat->login());
+    }
+
     public function testSetServerChangesTargetHostAndResetsSid(): void
     {
         $chat = $this->chat('knownsid', self::json(['sid' => 'newsid']));
@@ -407,5 +484,16 @@ final class ChatTest extends TestCase
         $chat = $this->chat(null, self::json(['hauptadmin' => 'Boss']));
 
         self::assertFalse($chat->hasModPrivileges('someone'));
+    }
+
+    public function testPrivilegesIgnoreEntriesThatArentNames(): void
+    {
+        $chat = $this->chat(
+            null,
+            self::json(['hauptadmin' => ['x'], 'admins' => [['name' => 'Anna'], 'Bert'], 'mods' => [1, null]])
+        );
+
+        self::assertFalse($chat->hasModPrivileges('anna'));
+        self::assertTrue($chat->hasAdminPrivileges('bert'));
     }
 }
