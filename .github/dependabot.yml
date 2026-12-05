@@ -1,8 +1,10 @@
 version: 2
 updates:
-  # composer.lock (the development tools); for new major versions the ranges in composer.json are widened
+  # composer.lock (the development tools). wkAPI is a library: a new major version is added to the
+  # range in composer.json (^7.0 || ^8.0) instead of replacing it, so projects can still install wkAPI
   - package-ecosystem: "composer"
     directory: "/"
+    versioning-strategy: widen
     schedule:
       interval: "weekly"
     cooldown:
