@@ -31,12 +31,32 @@ try {
 The constructor checks that the chat exists (one HEAD request). All failures caused by Webkicks
 (network errors, HTTP errors, error answers, invalid JSON) are thrown as subclasses of
 `wkprojects\wkapi\Exception\WkApiException`, which extends `\RuntimeException`. Malformed
-arguments (e.g. a server name that isn't a host name label) throw `\InvalidArgumentException`.
+arguments (a server name that isn't a host name label, a chat name that isn't one) throw
+`\InvalidArgumentException`.
 
 `getApiSid()` returns `null` if Webkicks rejects the credentials. `checkUser()` returns one of the
 `Constants::USER_*` values, `USER_STATUS_UNKNOWN` if the chat page could not be interpreted.
 `login()`, `logout()` and `sendMessage()` return `false` if Webkicks refuses them. Messages are sent
 as UTF-8; Webkicks accepts up to 820 bytes.
+
+### Chat names
+
+`ChatName` checks chat names without asking Webkicks. Webkicks' rule: 3 to 20 characters, only letters,
+digits, `-` and `_`, starting and ending with a letter or digit. Webkicks creates chats in lower case, so the
+lower-case name is canonical; use it to store, compare and request chats.
+
+```php
+use wkprojects\wkapi\ChatName;
+
+ChatName::normalize('Kaffee_Klatsch'); // 'kaffee_klatsch'
+ChatName::normalize('ab');             // null: not a chat name
+ChatName::isValid('kaffee-');          // false
+ChatName::PATTERN;                     // regex fragment for a name in any case, e.g. inside an address
+ChatName::CANONICAL_PATTERN;           // anchored regex for a stored name in lower case, e.g. a CHECK constraint
+```
+
+`Chat` takes the chat name in any case, uses it in lower case (`getCid()`) and throws
+`\InvalidArgumentException` for anything that isn't a chat name, before any request.
 
 For tests, pass your own Guzzle client (e.g. with a `MockHandler`) as the sixth constructor
 argument. Requests use absolute URLs, so the client needs no `base_uri`.

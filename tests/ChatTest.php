@@ -157,10 +157,38 @@ final class ChatTest extends TestCase
         new Chat($server, 'testchat', null, null, null, $this->client());
     }
 
-    public function testRejectsEmptyCid(): void
+    /** @return iterable<string, array{string}> */
+    public static function invalidCids(): iterable
     {
-        $this->expectException(\InvalidArgumentException::class);
-        new Chat('server5', '', null, null, null, $this->client());
+        yield 'empty' => [''];
+        yield 'too short' => ['ab'];
+        yield 'path' => ['testchat/../x'];
+        yield 'ends with an underscore' => ['testchat_'];
+    }
+
+    #[DataProvider('invalidCids')]
+    public function testRejectsInvalidCid(string $cid): void
+    {
+        $client = $this->client();
+        try {
+            new Chat('server5', $cid, null, null, null, $client);
+            self::fail('no exception');
+        } catch (\InvalidArgumentException) {
+            self::assertCount(0, $this->history, 'Webkicks is not asked');
+        }
+    }
+
+    public function testCidInLowerCase(): void
+    {
+        $client = $this->client();
+        $this->mock->append(new Response(200), new Response(200));
+
+        $chat = new Chat('server5', 'TestChat', null, null, null, $client);
+        self::assertSame('testchat', $chat->getCid());
+        self::assertSame('https://server5.webkicks.de/testchat', (string) $this->request(0)->getUri());
+
+        $chat->setCid('OtherChat');
+        self::assertSame('otherchat', $chat->getCid());
     }
 
     public function testCallWkPostsCredentialsAndDecodesJson(): void

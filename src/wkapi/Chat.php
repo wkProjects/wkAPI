@@ -26,11 +26,11 @@ class Chat
 
     /**
      * @param string $server      Webkicks server, e.g. "server5"
-     * @param string $cid         chat id (the path of the chat, e.g. "mychat")
+     * @param string $cid         chat id (the path of the chat, e.g. "mychat"); see ChatName, used in lower case
      * @param ClientInterface|null $httpClient custom HTTP client, e.g. for tests;
      *                            requests are made with absolute URLs
      *
-     * @throws \InvalidArgumentException if server or cid are malformed
+     * @throws \InvalidArgumentException if server or cid are malformed (cid: not a ChatName)
      * @throws ChatNotFoundException     if Webkicks doesn't know the chat
      * @throws ApiException              if Webkicks could not be reached or answered with another error
      */
@@ -92,12 +92,15 @@ class Chat
         return $this->cid;
     }
 
+    /**
+     * @param string $cid a chat name (see ChatName) in any case; stored in lower case, the canonical form
+     *
+     * @throws \InvalidArgumentException if $cid isn't a chat name
+     */
     public function setCid(string $cid): void
     {
-        if ($cid === '') {
-            throw new \InvalidArgumentException('The chat id must not be empty');
-        }
-        $this->cid = $cid;
+        $this->cid = ChatName::normalize($cid)
+            ?? throw new \InvalidArgumentException("Invalid chat id '{$cid}'");
         $this->sid = null;
         $this->teamlist = null;
     }
@@ -444,7 +447,7 @@ class Chat
         if ($uri === null) {
             return true;
         }
-        $path = rtrim(rawurldecode($uri->getPath()), '/');
+        $path = strtolower(rtrim(rawurldecode($uri->getPath()), '/'));
         return str_ends_with($path, '/' . $this->cid);
     }
 
