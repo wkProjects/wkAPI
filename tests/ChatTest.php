@@ -15,6 +15,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use wkprojects\wkapi\Chat;
+use wkprojects\wkapi\ChatState;
 use wkprojects\wkapi\Constants;
 use wkprojects\wkapi\Exception\ApiException;
 use wkprojects\wkapi\Exception\ChatNotFoundException;
@@ -523,5 +524,187 @@ final class ChatTest extends TestCase
 
         self::assertFalse($chat->hasModPrivileges('anna'));
         self::assertTrue($chat->hasAdminPrivileges('bert'));
+    }
+
+    public function testConstructorRejectsOffOriginRedirectToSamePath(): void
+    {
+        $client = $this->client();
+        $this->mock->append(
+            new Response(302, ['Location' => 'https://evil.example/testchat/']),
+            new Response(200)
+        );
+
+        $this->expectException(ChatNotFoundException::class);
+        new Chat('server5', 'testchat', null, null, null, $client);
+    }
+
+    /** @return iterable<string, array{list<Response|\Throwable>, ChatState}> */
+    public static function chatStates(): iterable
+    {
+        yield 'known chat after canonical redirect' => [
+            [
+                new Response(301, ['Location' => 'https://server5.webkicks.de/testchat/']),
+                new Response(200, [], '<title>testchat</title>'),
+            ],
+            ChatState::Ok,
+        ];
+        yield 'known chat without redirect' => [
+            [new Response(200, [], '<title>testchat</title>')],
+            ChatState::Ok,
+        ];
+        yield 'locked chat' => [
+            [
+                new Response(301, ['Location' => 'https://server5.webkicks.de/testchat/']),
+                new Response(200, [], '<html>Chat gesperrt.</html>'),
+            ],
+            ChatState::Locked,
+        ];
+        yield 'missing chat (404)' => [
+            [new Response(404)],
+            ChatState::Missing,
+        ];
+        yield 'missing chat redirected to Webkicks start page' => [
+            [
+                new Response(301, ['Location' => 'https://www.webkicks.de/']),
+                new Response(200, [], '<title>Webkicks</title>'),
+            ],
+            ChatState::Missing,
+        ];
+        yield 'missing chat redirected to another chat' => [
+            [
+                new Response(301, ['Location' => 'https://server5.webkicks.de/otherchat/']),
+                new Response(200, [], '<title>otherchat</title>'),
+            ],
+            ChatState::Missing,
+        ];
+        yield 'loopback fake server with custom client' => [
+            [
+                new Response(301, ['Location' => 'http://127.0.0.1/__webkicks/5/testchat/']),
+                new Response(200, [], '<title>testchat</title>'),
+            ],
+            ChatState::Ok,
+        ];
+        yield 'off-origin redirect is unknown' => [
+            [
+                new Response(302, ['Location' => 'https://evil.example/testchat/']),
+                new Response(200, [], '<title>testchat</title>'),
+            ],
+            ChatState::Unknown,
+        ];
+        yield 'off-origin redirect to root is unknown' => [
+            [
+                new Response(302, ['Location' => 'https://evil.example/']),
+                new Response(200, [], '<title>evil</title>'),
+            ],
+            ChatState::Unknown,
+        ];
+        yield 'server error (503)' => [
+            [new Response(503)],
+            ChatState::Unknown,
+        ];
+        yield 'rate limit (429)' => [
+            [new Response(429)],
+            ChatState::Unknown,
+        ];
+        yield 'network error' => [
+            [new ConnectException('timeout', new Request('GET', 'https://server5.webkicks.de/testchat'))],
+            ChatState::Unknown,
+        ];
+    }
+
+    /** @param list<Response|\Throwable> $responses */
+    #[DataProvider('chatStates')]
+    public function testStateClassifiesResponses(array $responses, ChatState $expected): void
+    {
+        $client = $this->client();
+        $this->mock->append(...$responses);
+
+        self::assertSame($expected, Chat::state('server5', 'TestChat', $client));
+        self::assertSame('GET', $this->request(0)->getMethod());
+        self::assertSame('https://server5.webkicks.de/testchat', (string) $this->request(0)->getUri());
+    }
+
+    public function testStateRejectsInvalidServerAndChatName(): void
+    {
+        $client = $this->client();
+        try {
+            Chat::state('bad.server', 'testchat', $client);
+            self::fail('Expected InvalidArgumentException for invalid server');
+        } catch (\InvalidArgumentException) {
+        }
+
+        try {
+            Chat::state('server5', 'ab', $client);
+            self::fail('Expected InvalidArgumentException for invalid chat name');
+        } catch (\InvalidArgumentException) {
+        }
+        self::assertCount(0, $this->history);
+    }
+
+    /** @return iterable<string, array{list<Response|\Throwable>, ?int}> */
+    public static function onlineCountResponses(): iterable
+    {
+        yield 'zero' => [[new Response(200, [], '0')], 0];
+        yield 'trimmed number' => [[new Response(200, [], " 42\n")], 42];
+        yield 'unknown chat text' => [[new Response(200, [], 'Ungültiger Chatname')], null];
+        yield 'empty body' => [[new Response(200, [], '')], null];
+        yield 'negative number' => [[new Response(200, [], '-1')], null];
+        yield 'not found' => [[new Response(404)], null];
+        yield 'server error' => [[new Response(503)], null];
+        yield 'redirect to Webkicks start page' => [
+            [
+                new Response(301, ['Location' => 'https://www.webkicks.de/']),
+                new Response(200, [], '12'),
+            ],
+            null,
+        ];
+        yield 'off-origin redirect' => [
+            [
+                new Response(302, ['Location' => 'https://evil.example/testchat/active/text']),
+                new Response(200, [], '12'),
+            ],
+            null,
+        ];
+        yield 'network error' => [
+            [new ConnectException('timeout', new Request('GET', 'https://server5.webkicks.de/testchat/active/text'))],
+            null,
+        ];
+    }
+
+    /** @param list<Response|\Throwable> $responses */
+    #[DataProvider('onlineCountResponses')]
+    public function testOnlineCount(array $responses, ?int $expected): void
+    {
+        $client = $this->client();
+        $this->mock->append(...$responses);
+
+        self::assertSame($expected, Chat::onlineCount('server5', 'TestChat', $client));
+        self::assertSame('GET', $this->request(0)->getMethod());
+        self::assertSame('https://server5.webkicks.de/testchat/active/text', (string) $this->request(0)->getUri());
+    }
+
+    public function testGetOnlineCountUsesChatServerAndCid(): void
+    {
+        $chat = $this->chat(null, new Response(200, [], '7'));
+
+        self::assertSame(7, $chat->getOnlineCount());
+        self::assertSame('https://server5.webkicks.de/testchat/active/text', (string) $this->request(1)->getUri());
+    }
+
+    public function testOnlineCountRejectsInvalidServerAndChatName(): void
+    {
+        $client = $this->client();
+        try {
+            Chat::onlineCount('bad.server', 'testchat', $client);
+            self::fail('Expected InvalidArgumentException for invalid server');
+        } catch (\InvalidArgumentException) {
+        }
+
+        try {
+            Chat::onlineCount('server5', 'ab', $client);
+            self::fail('Expected InvalidArgumentException for invalid chat name');
+        } catch (\InvalidArgumentException) {
+        }
+        self::assertCount(0, $this->history);
     }
 }

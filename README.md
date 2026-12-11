@@ -39,6 +39,20 @@ arguments (a server name that isn't a host name label, a chat name that isn't on
 `login()`, `logout()` and `sendMessage()` return `false` if Webkicks refuses them. Messages are sent
 as UTF-8; Webkicks accepts up to 820 bytes.
 
+### Chat status and online count (no credentials)
+
+```php
+use wkprojects\wkapi\Chat;
+use wkprojects\wkapi\ChatState;
+
+$state = Chat::state('server5', 'mychat');        // ChatState::Ok | Missing | Locked | Unknown
+$online = Chat::onlineCount('server5', 'mychat'); // int|null (also $chat->getOnlineCount())
+```
+
+`Chat::state()` checks whether a chat exists or is locked (`"Chat gesperrt."`) in one GET request without
+constructing a `Chat`. `Chat::onlineCount()` reads `/<chat>/active/text` and returns `null` if the chat
+doesn't exist or Webkicks didn't return a number. Both accept a custom Guzzle client and timeout.
+
 ### Chat names
 
 `ChatName` checks chat names without asking Webkicks. Webkicks' rule: 3 to 20 characters, only letters,
