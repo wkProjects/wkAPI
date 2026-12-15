@@ -69,6 +69,19 @@ ChatName::PATTERN;                     // regex fragment for a name in any case,
 ChatName::CANONICAL_PATTERN;           // anchored regex for a stored name in lower case, e.g. a CHECK constraint
 ```
 
+`ChatAddress` reads what people enter in a form, the chat's name or its address, and returns the canonical name
+and the server number if the input contains one. `null` means there is no chat name in it.
+
+```php
+use wkprojects\wkapi\ChatAddress;
+
+ChatAddress::parse(' Kaffee/ ')->name;                           // 'kaffee', ->server is null
+ChatAddress::parse('https://server2.webkicks.de/Kaffee/')->name; // 'kaffee', ->server is 2
+ChatAddress::parse('https://example.org/kaffee');                // null
+```
+
+If the form also has a field for the server, compare it with `->server`: the address may belong to another one.
+
 `Chat` takes the chat name in any case, uses it in lower case (`getCid()`) and throws
 `\InvalidArgumentException` for anything that isn't a chat name, before any request.
 
